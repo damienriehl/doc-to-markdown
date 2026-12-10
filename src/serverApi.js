@@ -7,9 +7,35 @@
 
 const SERVER_URL = "http://127.0.0.1:9378";
 const CACHE_DURATION_MS = 30_000; // 30 seconds
+const HEALTH_TIMEOUT_MS = 2000;
 
 let cachedStatus = null;
 let cachedAt = 0;
+let pendingProbe = null;
+
+async function probeServerHealth() {
+  const controller = new AbortController();
+  let timeout;
+  const deadline = new Promise((resolve) => {
+    timeout = setTimeout(() => {
+      resolve(false);
+      controller.abort();
+    }, HEALTH_TIMEOUT_MS);
+  });
+
+  try {
+    const health = fetch(`${SERVER_URL}/health`, { signal: controller.signal }).then(async (res) => {
+      if (!res.ok) return false;
+      const data = await res.json();
+      return data?.status === "ok";
+    });
+    return await Promise.race([health, deadline]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 /**
  * Check if the local API server is running.
@@ -20,19 +46,18 @@ export async function isServerAvailable() {
   if (cachedStatus !== null && now - cachedAt < CACHE_DURATION_MS) {
     return cachedStatus;
   }
+  if (pendingProbe) return pendingProbe;
 
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2000);
-    const res = await fetch(`${SERVER_URL}/health`, { signal: controller.signal });
-    clearTimeout(timeout);
-    const data = await res.json();
-    cachedStatus = data.status === "ok";
-  } catch {
-    cachedStatus = false;
+  const probe = probeServerHealth();
+  pendingProbe = probe;
+  const available = await probe;
+  // A cache clear may have detached this probe or started a newer one.
+  if (pendingProbe === probe) {
+    cachedStatus = available;
+    cachedAt = now;
+    pendingProbe = null;
   }
-  cachedAt = now;
-  return cachedStatus;
+  return available;
 }
 
 /**
@@ -41,6 +66,7 @@ export async function isServerAvailable() {
 export function clearServerCache() {
   cachedStatus = null;
   cachedAt = 0;
+  pendingProbe = null;
 }
 
 /**
