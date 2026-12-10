@@ -18,10 +18,9 @@
 
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
 import {
-  putProject,
+  putProjectWithFiles,
   getProject,
   listProjects,
-  putFiles,
   getFiles,
   saveLastProjectId,
   getLastProjectId,
@@ -242,7 +241,7 @@ export async function importProject(file, setProjectList, setServerConnected) {
   // --- Assign new UUIDs (always fresh, never overwrite) ---
   // The project id AND every chapter blobId must be regenerated. The `files`
   // store is keyed by blobId, so reusing the blobIds embedded in an imported
-  // project.json would make putFiles() overwrite an existing project's blob
+  // project.json would overwrite an existing project's blob
   // records and silently steal its source files (data loss). Fresh blobIds
   // (and chapter ids) keep every imported project fully independent.
   const newId = crypto.randomUUID();
@@ -268,10 +267,7 @@ export async function importProject(file, setProjectList, setServerConnected) {
   }
   projectRecord.name = finalName;
 
-  // --- Write to IDB ---
-  await putProject(projectRecord);
-
-  // --- Write source blobs (full project ZIPs only) ---
+  // Extract sources before starting the IndexedDB transaction.
   const blobs = [];
   for (const chapter of projectRecord.chapters ?? []) {
     const path = `sources/${chapter.fileName}`;
@@ -281,7 +277,7 @@ export async function importProject(file, setProjectList, setServerConnected) {
       blobs.push({ id: chapter.blobId, file: fileObj, name: chapter.fileName });
     }
   }
-  if (blobs.length > 0) await putFiles(newId, blobs);
+  await putProjectWithFiles(projectRecord, blobs);
 
   // --- Fire-and-forget server sync ---
   fireAndForget(
@@ -450,8 +446,7 @@ export function useProjectStore() {
           chapters,
           uiState: {},
         });
-        await putProject(projectRecord);
-        if (blobs.length > 0) await putFiles(id, blobs);
+        await putProjectWithFiles(projectRecord, blobs);
         saveLastProjectId(id);
         await requestPersistentStorage();
         setActiveProjectId(id);

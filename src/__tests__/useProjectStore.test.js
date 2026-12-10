@@ -1,15 +1,15 @@
 /**
  * useProjectStore tests
  *
- * Tests focus on the exported buildSnapshot helper and the async persistence
- * logic by directly interacting with projectDb/projectSerializer. The hook's
- * React state is thin and covered by these integration-style tests.
+ * Tests exercise the Save action, buildSnapshot, and the storage and serializer
+ * behavior that the hook relies on.
  *
- * Environment: fake-indexeddb, in-memory localStorage mock, no React required.
+ * Environment: fake-indexeddb with localStorage and React hooks stubbed.
  */
 
 import "fake-indexeddb/auto";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { failBlobWrite } from "./failBlobWrite.js";
 
 // --- localStorage mock -------------------------------------------------------
 // Vitest runs in Node where localStorage is a non-functional stub.
@@ -35,7 +35,38 @@ import {
   renameProject,
 } from "../projectDb.js";
 import { serializeProject, deserializeProject } from "../projectSerializer.js";
-import { buildSnapshot } from "../useProjectStore.js";
+import { buildSnapshot, useProjectStore } from "../useProjectStore.js";
+import { isServerAvailable, saveProjectToServer } from "../serverApi.js";
+
+let stateSlots;
+let nextSlot;
+vi.mock("react", () => {
+  // Render the hook's actions without mounting a DOM or running boot effects.
+  function useState(initialValue) {
+    const slot = nextSlot++;
+    if (!(slot in stateSlots)) stateSlots[slot] = initialValue;
+    return [stateSlots[slot], (value) => { stateSlots[slot] = value; }];
+  }
+
+  return {
+    useState,
+    useRef: (current) => useState({ current })[0],
+    useCallback: (callback) => callback,
+    useMemo: (compute) => compute(),
+    useEffect: () => {},
+  };
+});
+
+vi.mock("../serverApi.js", async (importOriginal) => ({
+  ...await importOriginal(),
+  isServerAvailable: vi.fn().mockResolvedValue(true),
+  saveProjectToServer: vi.fn().mockResolvedValue(null),
+}));
+
+function renderStore() {
+  nextSlot = 0;
+  return useProjectStore();
+}
 
 // --- Helpers -----------------------------------------------------------------
 
@@ -69,6 +100,8 @@ beforeEach(async () => {
   await _resetDbForTest();
   localStorage.clear();
 });
+
+afterEach(() => vi.restoreAllMocks());
 
 // --- buildSnapshot -----------------------------------------------------------
 
@@ -130,6 +163,47 @@ describe("buildSnapshot", () => {
 // --- save round-trip (via projectDb + projectSerializer) --------------------
 
 describe("save round-trip", () => {
+  it("preserves the saved record and blobs when a later blob write fails, then retries", async () => {
+    stateSlots = [];
+    const id = "saved-project";
+    const chapter = makeChapter({ blobId: "existing-blob" });
+    const { projectRecord, blobs } = serializeProject({
+      id, name: "Original", book: defaultBook, chapters: [chapter],
+    });
+    await putProject(projectRecord);
+    await putFiles(id, blobs);
+
+    const store = renderStore();
+    await store.load(id);
+    store.setChapters([
+      { ...chapter, file: fakeFile("ch01.docx", "replacement") },
+      makeChapter({
+        blobId: "new-blob", fileName: "ch02.docx", file: fakeFile("ch02.docx", "second"),
+      }),
+    ]);
+
+    const blobWrite = failBlobWrite("ch02.docx");
+    const failedSave = renderStore().save("Updated");
+    await expect(failedSave).rejects.toThrow();
+    expect(isServerAvailable).not.toHaveBeenCalled();
+    expect(renderStore().saveStatus).toBe("unsaved");
+    expect(await getProject(id)).toEqual(projectRecord);
+    const savedFiles = await getFiles(id);
+    expect([...savedFiles.keys()]).toEqual(["existing-blob"]);
+    expect(await savedFiles.get("existing-blob").text()).toBe("test-content");
+    await expect(failedSave).rejects.toThrow("Storage full. Free up browser storage and try again.");
+
+    blobWrite.mockRestore();
+    await expect(renderStore().save("Updated")).resolves.toBe(id);
+    expect(renderStore().saveStatus).toBe("saved");
+    const updatedRecord = await getProject(id);
+    expect(updatedRecord.name).toBe("Updated");
+    expect(saveProjectToServer).toHaveBeenCalledExactlyOnceWith("updated", updatedRecord);
+    const updatedFiles = await getFiles(id);
+    expect(await updatedFiles.get("existing-blob").text()).toBe("replacement");
+    expect(await updatedFiles.get("new-blob").text()).toBe("second");
+  });
+
   it("serializes, persists to IDB, and retrieves project with name matching what was saved", async () => {
     const id = crypto.randomUUID();
     const book = defaultBook;
