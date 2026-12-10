@@ -24,11 +24,14 @@ const RTF_TOKEN = new RegExp([
   /\}/,
   /\\(?<literal>[\\{}])/,
   /\\'(?<hex>[0-9a-fA-F]{2})/,
-  /\\u(?<decimal>-?\d+)\??/,
+  /\\uc(?<width>\d+) ?/,
+  /\\u(?<decimal>-?\d+) ?/,
   /\\(?<layout>par|line|tab)\b\s*/,
   /\\(?<punctuation>emdash|endash|lquote|rquote|ldblquote|rdblquote|bullet)\b/,
   /\\[A-Za-z]+-?\d*\s?/,
-  /(?<plainText>[^\\{}]+|\\)/,
+  /(?<symbol>\\[^A-Za-z\r\n])/,
+  /(?<sourceLineBreak>\r\n?|\n)/,
+  /(?<plainText>[^\\{}\r\n]+|\\)/,
 ].map(pattern => pattern.source).join("|"), "g");
 
 /**
@@ -36,26 +39,44 @@ const RTF_TOKEN = new RegExp([
  */
 function stripRtf(rtfString) {
   const output = [];
-  let ignoredDepth = 0;
+  const groups = [{ fallbackWidth: 1, ignored: false }];
+  let fallbackRemaining = 0;
 
   // Consume each escape as a unit so its decoded text cannot become RTF syntax.
   for (const match of rtfString.matchAll(RTF_TOKEN)) {
     const token = match[0];
-    const { destination, literal, hex, decimal, layout, punctuation, plainText } = match.groups;
+    const {
+      destination, literal, hex, width, decimal, layout, punctuation,
+      symbol, sourceLineBreak, plainText,
+    } = match.groups;
+    const group = groups[groups.length - 1];
 
-    // Only structural braces change the depth of an ignored destination.
+    // Structural braces end any pending fallback before changing the group.
     if (token[0] === "{") {
-      if (destination || ignoredDepth > 0) ignoredDepth++;
+      groups.push({
+        fallbackWidth: group.fallbackWidth,
+        ignored: group.ignored || Boolean(destination),
+      });
+      fallbackRemaining = 0;
     } else if (token === "}") {
-      ignoredDepth = Math.max(0, ignoredDepth - 1);
-    } else if (ignoredDepth === 0) {
-      if (hex !== undefined) {
-        output.push(String.fromCharCode(parseInt(hex, 16)));
-      } else if (decimal !== undefined) {
-        output.push(String.fromCharCode(Number(decimal)));
-      } else {
-        output.push(literal ?? CONTROL_TEXT[layout ?? punctuation] ?? plainText ?? "");
-      }
+      if (groups.length > 1) groups.pop();
+      fallbackRemaining = 0;
+    } else if (group.ignored) {
+      continue;
+    } else if (fallbackRemaining > 0) {
+      if (sourceLineBreak !== undefined) continue;
+      const skipped = Math.min(fallbackRemaining, plainText?.length ?? 1);
+      fallbackRemaining -= skipped;
+      if (plainText !== undefined) output.push(plainText.slice(skipped));
+    } else if (width !== undefined) {
+      group.fallbackWidth = Number(width);
+    } else if (decimal !== undefined) {
+      output.push(String.fromCharCode(Number(decimal)));
+      fallbackRemaining = group.fallbackWidth;
+    } else if (hex !== undefined) {
+      output.push(String.fromCharCode(parseInt(hex, 16)));
+    } else {
+      output.push(literal ?? CONTROL_TEXT[layout ?? punctuation] ?? symbol ?? sourceLineBreak ?? plainText ?? "");
     }
   }
 
