@@ -1134,7 +1134,7 @@ export default function RAGConverter() {
   const {
     book, setBook, chapters, setChapters,
     activeProjectId, activeProjectName, projectList,
-    isDirty, saveStatus, bootStatus,
+    isDirty, saveStatus, saveError, bootStatus, readStorageDiagnostics,
     serverConnected,
     save, load, switchProject, confirmSwitch, cancelSwitch, newProject,
     renameProject, deleteProject,
@@ -1148,6 +1148,14 @@ export default function RAGConverter() {
   const [importErrors, setImportErrors] = useState([]);
   const [projectNameInput, setProjectNameInput] = useState("");
   const [showSwitchConfirm, setShowSwitchConfirm] = useState(null);
+
+  async function handleSave() {
+    try {
+      await save(projectNameInput.trim() || "Untitled");
+    } catch {
+      // The store exposes the error to the alert below the Save button.
+    }
+  }
 
   // Sync project name input when active project changes
   useEffect(() => {
@@ -1514,7 +1522,8 @@ export default function RAGConverter() {
             }}
           />
           <button
-            onClick={() => save(projectNameInput.trim() || "Untitled")}
+            onClick={handleSave}
+            disabled={saveStatus === "saving"}
             style={{
               padding: "6px 16px",
               fontSize: 13,
@@ -1546,6 +1555,11 @@ export default function RAGConverter() {
           </button>
         </div>
 
+        {saveError && (
+          <p role="alert" style={{ fontSize: 13, fontWeight: 600, color: "var(--text)", margin: "4px 0 8px" }}>
+            {saveError}
+          </p>
+        )}
         <p style={{ fontSize: 13, color: "var(--muted)", margin: "4px 0 0", lineHeight: 1.5 }}>
           Convert DOCX, PDF, RTF, ODT, and TXT chapters to RAG-optimized Markdown &mdash; with YAML metadata, heading normalization, and a cross-reference index.
         </p>
@@ -1554,6 +1568,7 @@ export default function RAGConverter() {
       <ProjectList
         projects={projectList}
         activeProjectId={activeProjectId}
+        readStorageDiagnostics={readStorageDiagnostics}
         isDirty={isDirty}
         onSwitch={async (id) => {
           const result = await switchProject(id);

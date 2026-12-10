@@ -1,5 +1,5 @@
 import "fake-indexeddb/auto";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 // --- localStorage mock ---------
 // Vitest runs in Node environment where localStorage is a non-functional stub.
@@ -19,6 +19,7 @@ import {
   deleteProject,
   putFiles,
   getFiles,
+  getStorageDiagnostics,
   requestPersistentStorage,
   saveLastProjectId,
   getLastProjectId,
@@ -78,6 +79,8 @@ beforeEach(async () => {
   await _resetDbForTest();
   localStorage.clear();
 });
+
+afterEach(() => vi.restoreAllMocks());
 
 // --- Project CRUD ---------
 
@@ -216,6 +219,76 @@ describe("saveLastProjectId / getLastProjectId", () => {
 });
 
 // --- Storage Persistence ---------
+
+describe("getStorageDiagnostics", () => {
+  function mockStorage(storage) {
+    vi.spyOn(globalThis, "navigator", "get").mockReturnValue({ storage });
+  }
+
+  it("counts only stored source bytes owned by the project and reflects replacement and deletion", async () => {
+    const storage = {
+      estimate: vi.fn(async function () {
+        expect(this).toBe(storage);
+        return { usage: 900, quota: 1000 };
+      }),
+    };
+    mockStorage(storage);
+
+    const project = makeProjectRecord();
+    project.chapters[0].markdownContent = "# Generated Markdown";
+    await putProject(project);
+    await putFiles(project.id, [
+      { id: "blob-1", file: fakeFile("a.txt", "é"), name: "a.txt" },
+      { id: "retained-blob", file: fakeFile("b.txt", "abc"), name: "b.txt" },
+      { id: "empty-blob", file: fakeFile("empty.txt", ""), name: "empty.txt" },
+    ]);
+    await putFiles("other-project", [
+      { id: "other-blob", file: fakeFile("other.txt", "unrelated"), name: "other.txt" },
+    ]);
+
+    await expect(getStorageDiagnostics(project.id)).resolves.toEqual({
+      browserEstimate: { usage: 900, quota: 1000 },
+      projectSourceBytes: 5,
+    });
+
+    await putFiles(project.id, [
+      { id: "blob-1", file: fakeFile("a.txt", "a"), name: "a.txt" },
+    ]);
+    expect((await getStorageDiagnostics(project.id)).projectSourceBytes).toBe(4);
+
+    await deleteProject(project.id);
+    expect((await getStorageDiagnostics(project.id)).projectSourceBytes).toBe(0);
+  });
+
+  it("preserves zero usage and distinguishes an empty saved project from no active project", async () => {
+    mockStorage({ estimate: vi.fn().mockResolvedValue({ usage: 0, quota: 1000 }) });
+    const project = makeProjectRecord();
+    await putProject(project);
+
+    await expect(getStorageDiagnostics(project.id)).resolves.toEqual({
+      browserEstimate: { usage: 0, quota: 1000 },
+      projectSourceBytes: 0,
+    });
+    expect((await getStorageDiagnostics(null)).projectSourceBytes).toBeNull();
+  });
+
+  it.each([
+    ["unsupported", undefined],
+    ["without estimate", { persist: vi.fn() }],
+    ["rejected", { estimate: vi.fn().mockRejectedValue(new Error("Storage estimate denied")) }],
+    ["incomplete", { estimate: vi.fn().mockResolvedValue({ usage: 0 }) }],
+  ])("still reports saved source bytes with an %s browser estimate", async (_description, storage) => {
+    mockStorage(storage);
+    await putFiles("proj-1", [
+      { id: "blob-1", file: fakeFile("a.txt", "abc"), name: "a.txt" },
+    ]);
+
+    await expect(getStorageDiagnostics("proj-1")).resolves.toEqual({
+      browserEstimate: null,
+      projectSourceBytes: 3,
+    });
+  });
+});
 
 describe("requestPersistentStorage", () => {
   it("returns a boolean and never throws (even when navigator.storage is unavailable)", async () => {

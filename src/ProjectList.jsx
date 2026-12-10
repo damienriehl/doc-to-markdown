@@ -1,11 +1,81 @@
 import { useState, useRef, useEffect } from "react";
 
+const STORAGE_WARNING_FRACTION = 0.8;
+
+function formatStorageBytes(bytes) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${Number(value.toFixed(1))} ${units[unit]}`;
+}
+
+export function ProjectStorageStatus({ diagnostics, hasActiveProject }) {
+  const { browserEstimate, projectSourceBytes } = diagnostics ?? {};
+  const nearLimit = browserEstimate
+    && browserEstimate.usage >= browserEstimate.quota * STORAGE_WARNING_FRACTION;
+
+  return (
+    <div role="status" style={{
+      padding: "8px 12px",
+      borderBottom: "1px solid var(--border)",
+      fontSize: 13,
+      fontFamily: "var(--font-body)",
+      color: "var(--muted)",
+      lineHeight: 1.5,
+    }}>
+      {!diagnostics ? "Checking browser storage…" : (
+        <>
+          <div>
+            {browserEstimate
+              ? `Browser storage estimate for this site: ${formatStorageBytes(browserEstimate.usage)} used of ${formatStorageBytes(browserEstimate.quota)}`
+              : "Browser storage estimate unavailable"}
+          </div>
+          {hasActiveProject && (
+            <div>
+              Saved project sources: {projectSourceBytes === null ? "unavailable" : formatStorageBytes(projectSourceBytes)}
+            </div>
+          )}
+          {nearLimit && (
+            <div style={{ color: "var(--text)", fontWeight: 600 }}>
+              Browser storage is near or at its estimated limit. Export projects you want to keep, then delete unneeded projects.
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function ProjectStorageDiagnostics({ projects, readStorageDiagnostics, hasActiveProject }) {
+  const [report, setReport] = useState(null);
+
+  useEffect(() => {
+    let current = true;
+    readStorageDiagnostics().then(diagnostics => {
+      if (current) setReport({ projects, diagnostics });
+    });
+    return () => { current = false; };
+  }, [projects, readStorageDiagnostics]);
+
+  return (
+    <ProjectStorageStatus
+      diagnostics={report?.projects === projects ? report.diagnostics : null}
+      hasActiveProject={hasActiveProject}
+    />
+  );
+}
+
 /**
  * ProjectList — collapsible list of saved projects.
  *
  * Props:
  *   projects        — Array<{ id, name, updatedAt, chapters: Array, ... }> (from useProjectStore.projectList)
  *   activeProjectId — string | null
+ *   readStorageDiagnostics — () => Promise<{ browserEstimate, projectSourceBytes }>
  *   isDirty         — boolean (unused here; App.jsx handles the modal guard)
  *   onSwitch        — (id: string) => void
  *   onNew           — () => void
@@ -14,7 +84,7 @@ import { useState, useRef, useEffect } from "react";
  *   onExport        — (id: string, mode: "full"|"outputs-only") => Promise<void>
  *   onImport        — (file: File) => Promise<string>
  */
-export function ProjectList({ projects, activeProjectId, isDirty, onSwitch, onNew, onRename, onDelete, onExport, onImport }) {
+export function ProjectList({ projects, activeProjectId, readStorageDiagnostics, isDirty, onSwitch, onNew, onRename, onDelete, onExport, onImport }) {
   const [expanded, setExpanded] = useState(false);
   const [hovered, setHovered] = useState(null);
   const [editingId, setEditingId] = useState(null);
@@ -156,6 +226,13 @@ export function ProjectList({ projects, activeProjectId, isDirty, onSwitch, onNe
           Hide
         </button>
       </div>
+
+      <ProjectStorageDiagnostics
+        key={activeProjectId}
+        projects={projects}
+        readStorageDiagnostics={readStorageDiagnostics}
+        hasActiveProject={activeProjectId !== null}
+      />
 
       {/* Project cards */}
       {projects.length === 0 ? (
