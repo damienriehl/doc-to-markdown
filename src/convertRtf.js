@@ -6,64 +6,64 @@
  * For full-quality conversion, use the local API server (Pandoc).
  */
 
+const CONTROL_TEXT = {
+  par: "\n\n",
+  line: "\n",
+  tab: "\t",
+  emdash: "\u2014",
+  endash: "\u2013",
+  lquote: "\u2018",
+  rquote: "\u2019",
+  ldblquote: "\u201C",
+  rdblquote: "\u201D",
+  bullet: "\u2022",
+};
+
+const RTF_TOKEN = new RegExp([
+  /\{(?<destination>\\(?:fonttbl|colortbl|stylesheet|info|pict|object|rsidtbl|generator|mmathPr|themedata|colorschememapping|datastore|latentstyles)\b|\\\*\\[A-Za-z]+)?/,
+  /\}/,
+  /\\(?<literal>[\\{}])/,
+  /\\'(?<hex>[0-9a-fA-F]{2})/,
+  /\\u(?<decimal>-?\d+)\??/,
+  /\\(?<layout>par|line|tab)\b\s*/,
+  /\\(?<punctuation>emdash|endash|lquote|rquote|ldblquote|rdblquote|bullet)\b/,
+  /\\[A-Za-z]+-?\d*\s?/,
+  /(?<plainText>[^\\{}]+|\\)/,
+].map(pattern => pattern.source).join("|"), "g");
+
 /**
  * Strip RTF control sequences and return plain text.
- * Based on the RTF spec: control words start with \, groups use { }.
  */
 function stripRtf(rtfString) {
-  // Remove header groups: {\fonttbl...}, {\colortbl...}, {\stylesheet...}, {\info...}
-  let text = rtfString.replace(/\{\\(?:fonttbl|colortbl|stylesheet|info|pict|object|rsidtbl|generator|mmathPr|themedata|colorschememapping|datastore|latentstyles)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g, "");
+  const output = [];
+  let ignoredDepth = 0;
 
-  // Remove {\*\...} destination groups (optional destinations)
-  text = text.replace(/\{\\\*\\[a-z]+[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/gi, "");
+  // Consume each escape as a unit so its decoded text cannot become RTF syntax.
+  for (const match of rtfString.matchAll(RTF_TOKEN)) {
+    const token = match[0];
+    const { destination, literal, hex, decimal, layout, punctuation, plainText } = match.groups;
 
-  // Convert paragraph breaks
-  text = text.replace(/\\par\b\s*/g, "\n\n");
-  text = text.replace(/\\line\b\s*/g, "\n");
+    // Only structural braces change the depth of an ignored destination.
+    if (token[0] === "{") {
+      if (destination || ignoredDepth > 0) ignoredDepth++;
+    } else if (token === "}") {
+      ignoredDepth = Math.max(0, ignoredDepth - 1);
+    } else if (ignoredDepth === 0) {
+      if (hex !== undefined) {
+        output.push(String.fromCharCode(parseInt(hex, 16)));
+      } else if (decimal !== undefined) {
+        output.push(String.fromCharCode(Number(decimal)));
+      } else {
+        output.push(literal ?? CONTROL_TEXT[layout ?? punctuation] ?? plainText ?? "");
+      }
+    }
+  }
 
-  // Convert tabs
-  text = text.replace(/\\tab\b\s*/g, "\t");
-
-  // Handle special characters
-  text = text.replace(/\\emdash\b/g, "\u2014");
-  text = text.replace(/\\endash\b/g, "\u2013");
-  text = text.replace(/\\lquote\b/g, "\u2018");
-  text = text.replace(/\\rquote\b/g, "\u2019");
-  text = text.replace(/\\ldblquote\b/g, "\u201C");
-  text = text.replace(/\\rdblquote\b/g, "\u201D");
-  text = text.replace(/\\bullet\b/g, "\u2022");
-  text = text.replace(/\\\{/g, "{");
-  text = text.replace(/\\\}/g, "}");
-  text = text.replace(/\\\\/g, "\\");
-
-  // Handle unicode escapes: \'XX (hex byte)
-  text = text.replace(/\\'([0-9a-fA-F]{2})/g, (_, hex) =>
-    String.fromCharCode(parseInt(hex, 16))
-  );
-
-  // Handle \uN (unicode decimal) followed by a replacement char
-  text = text.replace(/\\u(\d+)[?]?/g, (_, dec) =>
-    String.fromCharCode(parseInt(dec, 10))
-  );
-  // Negative unicode values
-  text = text.replace(/\\u(-\d+)[?]?/g, (_, dec) =>
-    String.fromCharCode(parseInt(dec, 10) + 65536)
-  );
-
-  // Remove remaining control words (keep their trailing space if present)
-  text = text.replace(/\\[a-z]+[-]?\d*\s?/gi, "");
-
-  // Remove group braces
-  text = text.replace(/[{}]/g, "");
-
-  // Clean up whitespace
-  text = text.replace(/\r\n/g, "\n");
-  text = text.replace(/\r/g, "\n");
-  text = text.replace(/[ \t]+/g, " ");
-  text = text.replace(/\n{3,}/g, "\n\n");
-  text = text.trim();
-
-  return text;
+  return output.join("")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 /**

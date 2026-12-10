@@ -26,6 +26,35 @@ describe("convertRtf", () => {
     expect(result.md).toContain("Second paragraph");
   });
 
+  it("keeps escaped braces inside a formatting group", async () => {
+    const rtf = String.raw`{\rtf1{\b Use \{literal braces\} here.}}`;
+    const result = await convertRtf(fakeRtfFile(rtf));
+    expect(result).toEqual({
+      md: "Use {literal braces} here.",
+      numberingLevels: new Map(),
+      hasHeadingStyles: false,
+      isBasicQuality: true,
+    });
+  });
+
+  it("keeps literal backslashes before text that resembles control words", async () => {
+    const rtf = String.raw`{\rtf1 Path: C:\\temp\\b0 and \\\\server.}`;
+    const result = await convertRtf(fakeRtfFile(rtf));
+    expect(result.md).toBe(String.raw`Path: C:\temp\b0 and \\server.`);
+  });
+
+  it("converts real paragraph breaks next to escaped text", async () => {
+    const rtf = String.raw`{\rtf1 Type \\par\\\par\{Then continue.\}}`;
+    const result = await convertRtf(fakeRtfFile(rtf));
+    expect(result.md).toBe("Type \\par\\\n\n{Then continue.}");
+  });
+
+  it("ignores escaped braces inside an optional destination", async () => {
+    const rtf = String.raw`{\rtf1{\*\meta Hidden \} text}Keep \{this\}.}`;
+    const result = await convertRtf(fakeRtfFile(rtf));
+    expect(result.md).toBe("Keep {this}.");
+  });
+
   it("handles special characters", async () => {
     const rtf = String.raw`{\rtf1 em\emdash dash and \lquote quotes\rquote}`;
     const result = await convertRtf(fakeRtfFile(rtf));
