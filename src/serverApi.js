@@ -102,7 +102,7 @@ export async function saveProjectToServer(slug, projectRecord) {
       console.warn("[server sync] save failed:", res.status);
       return null;
     }
-    return res.json();
+    return await res.json();
   } catch (e) {
     console.warn("[server sync] save error:", e);
     return null;
@@ -129,7 +129,7 @@ export async function renameProjectOnServer(oldSlug, newSlug) {
       console.warn("[server sync] rename failed:", res.status);
       return null;
     }
-    return res.json();
+    return await res.json();
   } catch (e) {
     console.warn("[server sync] rename error:", e);
     return null;
@@ -152,7 +152,7 @@ export async function deleteProjectOnServer(slug) {
       console.warn("[server sync] delete failed:", res.status);
       return null;
     }
-    return res.json();
+    return await res.json();
   } catch (e) {
     console.warn("[server sync] delete error:", e);
     return null;
