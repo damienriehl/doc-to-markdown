@@ -7,7 +7,7 @@ import { isServerAvailable, convertViaServer } from "./serverApi.js";
 import { useProjectStore } from "./useProjectStore.js";
 import { ProjectList } from "./ProjectList.jsx";
 import { saveFile, saveBlob, smartFilename } from "./fileSaver.js";
-import { stripImageEmbeds } from "./stripImages.js";
+import { cleanMarkdown } from "./cleanMarkdown.js";
 
 // ─── Chapter Number Inference ────────────────────────────────────────────────
 
@@ -210,25 +210,6 @@ function htmlToMarkdown(html) {
   let md = walk(doc.body);
   md = md.replace(/\n{3,}/g, "\n\n").trim() + "\n";
   return md;
-}
-
-function cleanMarkdown(text) {
-  let t = text;
-  t = t.replace(/\\([.,:;!?'"\-()[\]])/g, "$1");
-  t = t.replace(/\n{3,}/g, "\n\n");
-  t = t.replace(/[ \t]+$/gm, "");
-  t = t.replace(/\]\(\s+/g, "](");
-  t = t.replace(/\u2018|\u2019/g, "'");
-  t = t.replace(/\u201c|\u201d/g, '"');
-  t = t.replace(/\s*\{[^}]*\}\s*$/gm, "");
-  // Strip empty markdown link clusters (belt-and-suspenders for Word bookmark artifacts)
-  t = t.replace(/(\[\]\(#?[^)]*\))+/g, "");
-  t = t.replace(/([^\n])\n(#{1,6}\s)/g, "$1\n\n$2");
-  // Replace tabs with spaces in heading lines
-  t = t.replace(/^(#{1,6}\s.*)$/gm, line => line.replace(/\t/g, " "));
-  // Strip base64 data URI embeds and Pandoc media/ references (belt-and-suspenders for server-converted output)
-  t = stripImageEmbeds(t);
-  return t.trim() + "\n";
 }
 
 // ─── Adaptive Outline Heading Detection ──────────────────────────────────────
@@ -1327,7 +1308,7 @@ export default function RAGConverter() {
           if (!result.hasHeadingStyles) {
             md = detectAndPromoteHeadings(md, result.numberingLevels);
           }
-          md = cleanMarkdown(md);
+          md = cleanMarkdown(md, { preserveRtfLiterals: ch.fileType === "rtf" });
 
           // Build and prepend YAML header
           setChapters(prev => prev.map(c => {
