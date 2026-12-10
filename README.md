@@ -120,7 +120,7 @@ The index file (`00-index.md`) maps chapters to core concepts and cross-referenc
 The browser app persists work as named **projects** in IndexedDB. From the project list you can:
 
 - **Export** a project as a ZIP in two modes:
-  - **Full project** — `project.json` + `sources/` (original uploads) + `outputs/` (generated Markdown, incl. `00-index.md`).
+  - **Full project** — `project.json` + `sources/` (original uploads keyed by chapter blob ID) + `outputs/` (generated Markdown, incl. `00-index.md`).
   - **Outputs only** — a flat ZIP of just the `.md` files.
 - **Import** a previously exported ZIP. A full ZIP restores sources and outputs; an
   outputs-only ZIP reconstructs chapters from the `.md` filenames. Imports always get
@@ -128,8 +128,10 @@ The browser app persists work as named **projects** in IndexedDB. From the proje
   the same ZIP twice never overwrites or corrupts an existing project. A name collision
   auto-appends ` (2)`, ` (3)`, etc.
 
-Round-trip is lossless: exporting an imported project yields byte-identical `sources/`
-and `outputs/` files. See `docs/evidence/uat-04/` for the verified UAT pack.
+Full ZIP imports restore each available source's bytes and the filename in `project.json`,
+including when several uploads share a filename. Older ZIPs with filename-keyed source
+entries are still supported. Re-exporting an imported project uses its new blob IDs in the
+source paths. See `docs/evidence/uat-04/` for the original project ZIP UAT pack.
 
 ## Tech stack
 
