@@ -59,7 +59,18 @@ function walkOdfNode(node) {
 
   const localName = node.localName;
   const ns = node.namespaceURI;
-  const children = Array.from(node.childNodes).map(walkOdfNode).join("");
+  const childNodes = Array.from(node.childNodes);
+
+  if (ns === TEXT_NS && localName === "list") {
+    const items = childNodes.filter(child => child.nodeType === 1);
+    return `\n${items.map(walkOdfNode).join("")}\n`;
+  }
+
+  if (ns === TEXT_NS && localName === "list-item") {
+    return renderListItem(childNodes);
+  }
+
+  const children = childNodes.map(walkOdfNode).join("");
 
   // text:h — heading
   if (ns === TEXT_NS && localName === "h") {
@@ -95,18 +106,6 @@ function walkOdfNode(node) {
     return children;
   }
 
-  // text:list — unordered/ordered list
-  if (ns === TEXT_NS && localName === "list") {
-    return `\n${children}\n`;
-  }
-
-  // text:list-item
-  if (ns === TEXT_NS && localName === "list-item") {
-    // Flatten to simple bullet points
-    const content = children.trim().replace(/\n{2,}/g, "\n");
-    return `- ${content}\n`;
-  }
-
   // text:line-break
   if (ns === TEXT_NS && localName === "line-break") {
     return "\n";
@@ -125,4 +124,25 @@ function walkOdfNode(node) {
 
   // Default: recurse into children
   return children;
+}
+
+function renderListItem(childNodes) {
+  let markdown = "-";
+  let separator = " ";
+
+  for (const child of childNodes) {
+    if (child.nodeType !== 1) continue;
+    const block = walkOdfNode(child).trim();
+    if (!block) continue;
+
+    const isNestedList = child.namespaceURI === TEXT_NS && child.localName === "list";
+    if (isNestedList && markdown === "-") separator = "\n";
+    markdown += separator + block;
+
+    // A blank line lets the following block resume at the parent level.
+    separator = isNestedList ? "\n\n" : "\n";
+  }
+
+  // Align each continuation with the text after the two-character bullet marker.
+  return `${markdown.replace(/\n(?=[^\n])/g, "\n  ")}\n`;
 }
