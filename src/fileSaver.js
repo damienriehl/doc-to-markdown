@@ -89,6 +89,35 @@ function anchorDownload(filename, blob) {
   globalThis.URL.revokeObjectURL(url);
 }
 
+async function saveWithPicker(options, content) {
+  let fileHandle;
+  try {
+    fileHandle = await globalThis.showSaveFilePicker({
+      ...options,
+      startIn: cachedFileHandle ?? "downloads",
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      return;
+    }
+    throw err;
+  }
+
+  cachedFileHandle = fileHandle;
+  const writable = await fileHandle.createWritable();
+  try {
+    await writable.write(content);
+  } catch (err) {
+    try {
+      await writable.abort();
+    } catch {
+      // Preserve the original write error if cleanup fails.
+    }
+    throw err;
+  }
+  await writable.close();
+}
+
 // ─── saveFile ─────────────────────────────────────────────────────────────────
 
 /**
@@ -104,30 +133,15 @@ export async function saveFile(filename, content, opts = {}) {
   const forceFallback = opts.forceFallback ?? false;
 
   if (!forceFallback && typeof globalThis.showSaveFilePicker === "function") {
-    try {
-      const fileHandle = await globalThis.showSaveFilePicker({
-        suggestedName: filename,
-        startIn: cachedFileHandle ?? "downloads",
-        types: [
-          {
-            description: "Markdown file",
-            accept: { "text/markdown": [".md"] },
-          },
-        ],
-      });
-
-      cachedFileHandle = fileHandle;
-
-      const writable = await fileHandle.createWritable();
-      await writable.write(content);
-      await writable.close();
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        // User cancelled — do nothing
-        return;
-      }
-      throw err;
-    }
+    await saveWithPicker({
+      suggestedName: filename,
+      types: [
+        {
+          description: "Markdown file",
+          accept: { "text/markdown": [".md"] },
+        },
+      ],
+    }, content);
   } else {
     // Fallback: anchor-click
     const blob = new Blob([content], { type: mimeType });
@@ -146,24 +160,7 @@ export async function saveFile(filename, content, opts = {}) {
  */
 export async function saveBlob(filename, blob) {
   if (typeof globalThis.showSaveFilePicker === "function") {
-    try {
-      const fileHandle = await globalThis.showSaveFilePicker({
-        suggestedName: filename,
-        startIn: cachedFileHandle ?? "downloads",
-      });
-
-      cachedFileHandle = fileHandle;
-
-      const writable = await fileHandle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        // User cancelled — do nothing
-        return;
-      }
-      throw err;
-    }
+    await saveWithPicker({ suggestedName: filename }, blob);
   } else {
     // Fallback: anchor-click
     anchorDownload(filename, blob);
