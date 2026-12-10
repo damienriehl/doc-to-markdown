@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
-import { slugify } from "../serverApi.js";
+import { clearServerCache, isServerAvailable, slugify } from "../serverApi.js";
 
 // --- slugify (pure function, no mocking needed) ---
 
@@ -30,6 +30,143 @@ describe("slugify", () => {
 });
 
 // --- Server API functions with mocked fetch ---
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
+describe("isServerAvailable", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn());
+    clearServerCache();
+  });
+
+  afterEach(() => {
+    clearServerCache();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["headers", "body"])("times out and aborts while waiting for %s", async (stage) => {
+    const stalled = deferred();
+    const response = { ok: true, json: vi.fn(() => stalled.promise) };
+    fetch.mockReturnValueOnce(stage === "headers" ? stalled.promise : Promise.resolve(response));
+
+    const onResult = vi.fn();
+    const probe = isServerAvailable().then(onResult);
+    const [url, { signal }] = fetch.mock.calls[0];
+    expect(url).toBe("http://127.0.0.1:9378/health");
+
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(onResult).not.toHaveBeenCalled();
+    expect(signal.aborted).toBe(false);
+    expect(response.json).toHaveBeenCalledTimes(stage === "body" ? 1 : 0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal.aborted).toBe(true);
+    expect(onResult).toHaveBeenCalledExactlyOnceWith(false);
+    expect(vi.getTimerCount()).toBe(0);
+    await probe;
+
+    stalled.resolve(stage === "headers" ? { ok: true, json: async () => ({ status: "ok" }) } : { status: "ok" });
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(isServerAvailable()).resolves.toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the timer active during parsing and clears it after success", async () => {
+    const body = deferred();
+    const json = vi.fn(() => body.promise);
+    fetch.mockResolvedValueOnce({ ok: true, json });
+
+    const probe = isServerAvailable();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(json).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    body.resolve({ status: "ok" });
+    await expect(probe).resolves.toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(false);
+  });
+
+  it.each([
+    ["an HTTP error with a healthy payload", () => new Response('{"status":"ok"}', { status: 503 })],
+    ["an unexpected health status", () => new Response('{"status":"starting"}')],
+    ["a null payload", () => new Response("null")],
+    ["malformed JSON", () => new Response('{"status":')],
+  ])("returns false and clears the timer for %s", async (_label, makeResponse) => {
+    fetch.mockResolvedValueOnce(makeResponse());
+
+    await expect(isServerAvailable()).resolves.toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("clears the timer when fetch rejects before headers", async () => {
+    fetch.mockRejectedValueOnce(new Error("Network error"));
+
+    await expect(isServerAvailable()).resolves.toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(false);
+  });
+
+  it.each([true, false])("shares a probe and caches %s for 30 seconds from its start", async (healthy) => {
+    const headers = deferred();
+    fetch.mockReturnValueOnce(headers.promise);
+    fetch.mockResolvedValue(new Response('{"status":"ok"}'));
+
+    const first = isServerAvailable();
+    const second = isServerAvailable();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    headers.resolve(new Response(JSON.stringify({ status: healthy ? "ok" : "starting" })));
+    await expect(Promise.all([first, second])).resolves.toEqual([healthy, healthy]);
+
+    await vi.advanceTimersByTimeAsync(28_999);
+    await expect(isServerAvailable()).resolves.toBe(healthy);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(isServerAvailable()).resolves.toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["before", "after"])("ignores a cleared probe that settles %s the new one", async (order) => {
+    const oldBody = deferred();
+    const newHeaders = deferred();
+    fetch.mockResolvedValueOnce({ ok: true, json: () => oldBody.promise });
+    fetch.mockReturnValueOnce(newHeaders.promise);
+
+    const oldProbe = isServerAvailable();
+    await vi.advanceTimersByTimeAsync(0);
+    clearServerCache();
+
+    const newProbe = isServerAvailable();
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    if (order === "after") {
+      newHeaders.resolve(new Response('{"status":"starting"}'));
+      await expect(newProbe).resolves.toBe(false);
+    }
+
+    oldBody.resolve({ status: "ok" });
+    await expect(oldProbe).resolves.toBe(true);
+
+    const nextRead = isServerAvailable();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    if (order === "before") {
+      newHeaders.resolve(new Response('{"status":"starting"}'));
+    }
+    await expect(Promise.all([newProbe, nextRead])).resolves.toEqual([false, false]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
 
 describe("saveProjectToServer", () => {
   let saveProjectToServer;
