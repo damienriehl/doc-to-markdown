@@ -39,7 +39,10 @@ export async function convertOdt(file) {
     throw new Error("ODT content.xml has no text body");
   }
 
-  const md = walkOdfNode(textBody);
+  const listStyles = new Map(Array.from(doc.getElementsByTagNameNS(TEXT_NS, "list-style"),
+    style => [style.getAttributeNS(STYLE_NS, "name"), style]
+  ));
+  const md = walkOdfNode(textBody, listStyles);
   const cleaned = md.replace(/\n{3,}/g, "\n\n").trim();
 
   return {
@@ -51,9 +54,10 @@ export async function convertOdt(file) {
 }
 
 const TEXT_NS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+const STYLE_NS = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 
-function walkOdfNode(node) {
+function walkOdfNode(node, listStyles, depth = 0, parentStyle) {
   if (node.nodeType === 3) return node.textContent;
   if (node.nodeType !== 1) return "";
 
@@ -62,15 +66,22 @@ function walkOdfNode(node) {
   const childNodes = Array.from(node.childNodes);
 
   if (ns === TEXT_NS && localName === "list") {
-    const items = childNodes.filter(child => child.nodeType === 1);
-    return `\n${items.map(walkOdfNode).join("")}\n`;
+    const styleName = node.getAttributeNS(TEXT_NS, "style-name");
+    const style = styleName ? listStyles.get(styleName) : parentStyle;
+    const level = depth + 1;
+    const levelStyle = findListLevel(style, level) ?? findListLevel(parentStyle, level);
+    let itemNumber = decimalStart(levelStyle);
+    const walkChild = child => walkOdfNode(child, listStyles, level, style);
+
+    const items = childNodes.filter(child => child.nodeType === 1).map(child => {
+      if (child.namespaceURI !== TEXT_NS || child.localName !== "list-item") return walkChild(child);
+      const marker = itemNumber === null ? "-" : `${itemNumber++}.`;
+      return renderListItem(child.childNodes, marker, walkChild);
+    });
+    return `\n${items.join("")}\n`;
   }
 
-  if (ns === TEXT_NS && localName === "list-item") {
-    return renderListItem(childNodes);
-  }
-
-  const children = childNodes.map(walkOdfNode).join("");
+  const children = childNodes.map(child => walkOdfNode(child, listStyles, depth, parentStyle)).join("");
 
   // text:h — heading
   if (ns === TEXT_NS && localName === "h") {
@@ -126,23 +137,45 @@ function walkOdfNode(node) {
   return children;
 }
 
-function renderListItem(childNodes) {
-  let markdown = "-";
+function findListLevel(listStyle, level) {
+  if (!listStyle) return undefined;
+  return Array.from(listStyle.childNodes).find(child =>
+    child.nodeType === 1 && child.namespaceURI === TEXT_NS &&
+    Number(child.getAttributeNS(TEXT_NS, "level")) === level
+  );
+}
+
+function decimalStart(levelStyle) {
+  if (levelStyle?.localName !== "list-level-style-number") return null;
+  if (levelStyle.hasAttributeNS(STYLE_NS, "num-format") &&
+      levelStyle.getAttributeNS(STYLE_NS, "num-format") !== "1") return null;
+
+  const start = Number(levelStyle.getAttributeNS(TEXT_NS, "start-value"));
+  return Number.isSafeInteger(start) && start > 0 ? start : 1;
+}
+
+function renderListItem(childNodes, marker, walkChild) {
+  let markdown = marker;
   let separator = " ";
 
-  for (const child of childNodes) {
+  for (const child of Array.from(childNodes)) {
     if (child.nodeType !== 1) continue;
-    const block = walkOdfNode(child).trim();
+    const block = walkChild(child).trim();
     if (!block) continue;
 
     const isNestedList = child.namespaceURI === TEXT_NS && child.localName === "list";
-    if (isNestedList && markdown === "-") separator = "\n";
+    if (isNestedList && markdown === marker) {
+      separator = "\n";
+    } else if (isNestedList && /^\d+\. /.test(block) && !block.startsWith("1. ")) {
+      // Only an ordered list starting at 1 can interrupt a Markdown paragraph.
+      separator = "\n\n";
+    }
     markdown += separator + block;
 
     // A blank line lets the following block resume at the parent level.
     separator = isNestedList ? "\n\n" : "\n";
   }
 
-  // Align each continuation with the text after the two-character bullet marker.
-  return `${markdown.replace(/\n(?=[^\n])/g, "\n  ")}\n`;
+  const indent = " ".repeat(marker.length + 1);
+  return `${markdown.replace(/\n(?=[^\n])/g, `\n${indent}`)}\n`;
 }
