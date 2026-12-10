@@ -82,6 +82,35 @@ describe("convertRtf", () => {
     expect(result.md).toContain("café");
   });
 
+  it.each([
+    ["skips one fallback character by default", String.raw`{\rtf1 caf\u233 e noir}`, "café noir"],
+    ["keeps visible punctuation with width zero", String.raw`{\rtf1\uc0 Caf\u233?}`, "Café?"],
+    [
+      "inherits and restores the fallback width around a nested override",
+      String.raw`{\rtf1\uc2 {\b\u233e!{\i\uc0\u233?}\u233e!}\u233e!clair}`,
+      "éé?ééclair",
+    ],
+    ["skips two literal fallback characters", String.raw`{\rtf1\uc2 \u233e!clair}`, "éclair"],
+    [
+      "counts an escaped byte and an escaped brace as one character each",
+      String.raw`{\rtf1\uc2 \u233\'65\{clair \}}`,
+      "éclair }",
+    ],
+    [
+      "ends an unfinished skip at opening and closing group braces",
+      String.raw`{\rtf1\uc2 \u233e{\b body}{\b\u233e}tail}`,
+      "ébodyétail",
+    ],
+    [
+      "counts a control symbol and ignores source line breaks during a skip",
+      String.raw`{\rtf1\u233` + "\r\n" + String.raw`\~clair}`,
+      "éclair",
+    ],
+  ])("%s", async (_description, rtf, expected) => {
+    const { md } = await convertRtf(fakeRtfFile(rtf));
+    expect(md).toBe(expected);
+  });
+
   it("returns empty numberingLevels and hasHeadingStyles false", async () => {
     const rtf = String.raw`{\rtf1 test}`;
     const result = await convertRtf(fakeRtfFile(rtf));
