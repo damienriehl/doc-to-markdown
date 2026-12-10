@@ -22,6 +22,7 @@ import {
   getProject,
   listProjects,
   getFiles,
+  getStorageDiagnostics,
   saveLastProjectId,
   getLastProjectId,
   requestPersistentStorage,
@@ -331,6 +332,8 @@ export function buildSnapshot(book, chapters) {
  *   projectList: Array,
  *   isDirty: boolean,
  *   saveStatus: "saved"|"unsaved"|"saving",
+ *   saveError: string|null,
+ *   readStorageDiagnostics: Function,
  *   bootStatus: "idle"|"loading"|"ready",
  *   save: Function,
  *   load: Function,
@@ -350,6 +353,7 @@ export function useProjectStore() {
   const [projectList, setProjectList] = useState([]);
   const [bootStatus, setBootStatus] = useState("idle");   // "idle" | "loading" | "ready"
   const [saveStatus, setSaveStatus] = useState("saved");  // "saved" | "unsaved" | "saving"
+  const [saveError, setSaveError] = useState(null);
   const [serverConnected, setServerConnected] = useState(false);
 
   // Tracks the snapshot at last save/load — used for isDirty comparison
@@ -425,6 +429,11 @@ export function useProjectStore() {
     return () => window.removeEventListener("beforeunload", handler);
   }, [isDirty]);
 
+  const readStorageDiagnostics = useCallback(
+    () => getStorageDiagnostics(activeProjectId),
+    [activeProjectId]
+  );
+
   // --- save -----------------------------------------------------------------
 
   /**
@@ -437,6 +446,7 @@ export function useProjectStore() {
     async (name) => {
       const id = activeProjectId || crypto.randomUUID();
       const projectName = name || activeProjectName || "Untitled";
+      setSaveError(null);
       setSaveStatus("saving");
       try {
         const { projectRecord, blobs } = serializeProject({
@@ -468,6 +478,7 @@ export function useProjectStore() {
         setProjectList(list);
         return id;
       } catch (err) {
+        setSaveError(err?.message || "Could not save the project. Try again.");
         setSaveStatus("unsaved");
         throw err;
       }
@@ -527,6 +538,7 @@ export function useProjectStore() {
       setActiveProjectName("");
       savedSnapshotRef.current = null;
       setSaveStatus("saved");
+      setSaveError(null);
       try { localStorage.removeItem("doc-to-markdown:lastProjectId"); } catch { /* ignore */ }
     }
     // Fire-and-forget server delete
@@ -564,6 +576,7 @@ export function useProjectStore() {
     // Set snapshot from deserialized values — prevents false-positive isDirty after load
     savedSnapshotRef.current = buildSnapshot(b, c);
     setSaveStatus("saved");
+    setSaveError(null);
     return { book: b, chapters: c };
   }, []);
 
@@ -619,6 +632,7 @@ export function useProjectStore() {
     setActiveProjectName("");
     savedSnapshotRef.current = null;
     setSaveStatus("saved");
+    setSaveError(null);
   }, []);
 
   // --- exportProject (hook wrapper) -----------------------------------------
@@ -645,6 +659,8 @@ export function useProjectStore() {
     projectList,
     isDirty,
     saveStatus,
+    saveError,
+    readStorageDiagnostics,
     bootStatus,
     serverConnected,
     save,

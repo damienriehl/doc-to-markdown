@@ -163,6 +163,32 @@ describe("buildSnapshot", () => {
 // --- save round-trip (via projectDb + projectSerializer) --------------------
 
 describe("save round-trip", () => {
+  it("reports sources saved for the active project independently of unsaved edits", async () => {
+    stateSlots = [];
+    const { projectRecord, blobs } = serializeProject({
+      id: "saved-project", name: "Original", book: defaultBook, chapters: [makeChapter()],
+    });
+    await putProject(projectRecord);
+    await putFiles(projectRecord.id, blobs);
+    vi.spyOn(globalThis, "navigator", "get").mockReturnValue({
+      storage: { estimate: vi.fn().mockResolvedValue({ usage: 400, quota: 500 }) },
+    });
+
+    const store = renderStore();
+    expect((await store.readStorageDiagnostics()).projectSourceBytes).toBeNull();
+    await store.load(projectRecord.id);
+    const loadedStore = renderStore();
+    loadedStore.setChapters([makeChapter({ file: fakeFile("unsaved.docx", "unsaved") })]);
+
+    await expect(renderStore().readStorageDiagnostics()).resolves.toEqual({
+      browserEstimate: { usage: 400, quota: 500 },
+      projectSourceBytes: blobs[0].file.size,
+    });
+
+    loadedStore.newProject();
+    expect((await renderStore().readStorageDiagnostics()).projectSourceBytes).toBeNull();
+  });
+
   it("preserves the saved record and blobs when a later blob write fails, then retries", async () => {
     stateSlots = [];
     const id = "saved-project";
@@ -184,24 +210,28 @@ describe("save round-trip", () => {
 
     const blobWrite = failBlobWrite("ch02.docx");
     const failedSave = renderStore().save("Updated");
-    await expect(failedSave).rejects.toThrow();
+    const storageError = "Storage full. In Projects, export anything you want to keep, then delete unneeded projects and try again.";
+    await expect(failedSave).rejects.toThrow(storageError);
     expect(isServerAvailable).not.toHaveBeenCalled();
     expect(renderStore().saveStatus).toBe("unsaved");
+    expect(renderStore().saveError).toBe(storageError);
     expect(await getProject(id)).toEqual(projectRecord);
     const savedFiles = await getFiles(id);
     expect([...savedFiles.keys()]).toEqual(["existing-blob"]);
     expect(await savedFiles.get("existing-blob").text()).toBe("test-content");
-    await expect(failedSave).rejects.toThrow("Storage full. Free up browser storage and try again.");
+    expect((await renderStore().readStorageDiagnostics()).projectSourceBytes).toBe(blobs[0].file.size);
 
     blobWrite.mockRestore();
     await expect(renderStore().save("Updated")).resolves.toBe(id);
     expect(renderStore().saveStatus).toBe("saved");
+    expect(renderStore().saveError).toBeNull();
     const updatedRecord = await getProject(id);
     expect(updatedRecord.name).toBe("Updated");
     expect(saveProjectToServer).toHaveBeenCalledExactlyOnceWith("updated", updatedRecord);
     const updatedFiles = await getFiles(id);
     expect(await updatedFiles.get("existing-blob").text()).toBe("replacement");
     expect(await updatedFiles.get("new-blob").text()).toBe("second");
+    expect((await renderStore().readStorageDiagnostics()).projectSourceBytes).toBe(17);
   });
 
   it("serializes, persists to IDB, and retrieves project with name matching what was saved", async () => {

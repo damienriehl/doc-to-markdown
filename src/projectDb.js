@@ -88,7 +88,7 @@ async function writeWithStorageError(write) {
     // Dexie wraps per-file bulkPut failures in a BulkError.
     if (err.name === "QuotaExceededError" ||
         err.failures?.some(failure => failure.name === "QuotaExceededError")) {
-      throw new Error("Storage full. Free up browser storage and try again.");
+      throw new Error("Storage full. In Projects, export anything you want to keep, then delete unneeded projects and try again.");
     }
     throw err;
   }
@@ -201,7 +201,40 @@ export async function getFiles(projectId) {
   return map;
 }
 
-// --- Storage Persistence ---------
+// --- Browser Storage ---------
+
+/**
+ * Report the site's estimated usage and quota separately from the source
+ * bytes stored in IndexedDB for the active project. An unavailable value is null.
+ */
+export async function getStorageDiagnostics(projectId = null) {
+  const [browserEstimate, projectSourceBytes] = await Promise.all([
+    estimateBrowserStorage(),
+    projectId === null ? null : getProjectSourceBytes(projectId).catch(() => null),
+  ]);
+  return { browserEstimate, projectSourceBytes };
+}
+
+async function estimateBrowserStorage() {
+  try {
+    const estimate = await globalThis.navigator?.storage?.estimate?.();
+    const { usage, quota } = estimate ?? {};
+    if (Number.isFinite(usage) && usage >= 0 && Number.isFinite(quota) && quota >= 0) {
+      return { usage, quota };
+    }
+  } catch {
+    // Some browsers deny estimates even where the API is available.
+  }
+  return null;
+}
+
+async function getProjectSourceBytes(projectId) {
+  let bytes = 0;
+  await getDb().files.where("projectId").equals(projectId).each(({ size }) => {
+    bytes += size;
+  });
+  return bytes;
+}
 
 /**
  * Request persistent storage to prevent browser eviction of IndexedDB data.
