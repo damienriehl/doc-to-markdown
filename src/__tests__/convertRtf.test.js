@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { cleanMarkdown } from "../cleanMarkdown.js";
 import { convertRtf } from "../convertRtf.js";
 
 describe("convertRtf", () => {
@@ -53,6 +54,18 @@ describe("convertRtf", () => {
     const rtf = String.raw`{\rtf1{\*\meta Hidden \} text}Keep \{this\}.}`;
     const result = await convertRtf(fakeRtfFile(rtf));
     expect(result.md).toBe("Keep {this}.");
+  });
+
+  it("keeps escaped text through browser Markdown cleanup", async () => {
+    const rtf = String.raw`{\rtf1 Use \\(literal\\) and \{braces\}\par Next paragraph.}`;
+    const { md } = await convertRtf(fakeRtfFile(rtf));
+    expect(cleanMarkdown(md, { preserveRtfLiterals: true }))
+      .toBe("Use \\(literal\\) and {braces}\n\nNext paragraph.\n");
+  });
+
+  it("still removes Markdown artifacts by default", () => {
+    const md = "Use \\(literal\\) and {artifact}";
+    expect(cleanMarkdown(md)).toBe("Use (literal) and\n");
   });
 
   it("handles special characters", async () => {
