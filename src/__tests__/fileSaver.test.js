@@ -120,6 +120,7 @@ describe("saveFile — showSaveFilePicker path", () => {
     mockWritable = {
       write: vi.fn().mockResolvedValue(undefined),
       close: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn().mockResolvedValue(undefined),
     };
 
     mockFileHandle = {
@@ -143,6 +144,24 @@ describe("saveFile — showSaveFilePicker path", () => {
     expect(callArgs.suggestedName).toBe("chapter.md");
     expect(mockWritable.write).toHaveBeenCalledWith("# Chapter");
     expect(mockWritable.close).toHaveBeenCalledOnce();
+    expect(mockWritable.abort).not.toHaveBeenCalled();
+  });
+
+  it("aborts the stream when writing text fails", async () => {
+    const writeError = new Error("Text write failed");
+    mockWritable.write.mockRejectedValue(writeError);
+
+    await expect(saveFile("chapter.md", "# Chapter")).rejects.toBe(writeError);
+
+    expect(mockWritable.abort).toHaveBeenCalledOnce();
+    expect(mockWritable.close).not.toHaveBeenCalled();
+  });
+
+  it("propagates AbortError from opening a writable", async () => {
+    const openError = new DOMException("Opening the writable failed", "AbortError");
+    mockFileHandle.createWritable.mockRejectedValue(openError);
+
+    await expect(saveFile("chapter.md", "# Chapter")).rejects.toBe(openError);
   });
 
   it("AbortError: does nothing (no fallback triggered)", async () => {
@@ -152,6 +171,7 @@ describe("saveFile — showSaveFilePicker path", () => {
     const createObjectURLSpy = vi.spyOn(URL, "createObjectURL");
     await saveFile("chapter.md", "# Chapter");
 
+    expect(mockFileHandle.createWritable).not.toHaveBeenCalled();
     expect(createObjectURLSpy).not.toHaveBeenCalled();
   });
 
@@ -239,6 +259,7 @@ describe("saveBlob — showSaveFilePicker path", () => {
     mockWritable = {
       write: vi.fn().mockResolvedValue(undefined),
       close: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn().mockResolvedValue(undefined),
     };
 
     mockFileHandle = {
@@ -263,6 +284,30 @@ describe("saveBlob — showSaveFilePicker path", () => {
     expect(callArgs.suggestedName).toBe("archive.zip");
     expect(mockWritable.write).toHaveBeenCalledWith(blob);
     expect(mockWritable.close).toHaveBeenCalledOnce();
+    expect(mockWritable.abort).not.toHaveBeenCalled();
+  });
+
+  it("aborts the stream and propagates AbortError from writing a ZIP", async () => {
+    const blob = new Blob(["zip data"], { type: "application/zip" });
+    const writeError = new DOMException("ZIP write interrupted", "AbortError");
+    mockWritable.write.mockRejectedValue(writeError);
+
+    await expect(saveBlob("archive.zip", blob)).rejects.toBe(writeError);
+
+    expect(mockWritable.abort).toHaveBeenCalledOnce();
+    expect(mockWritable.close).not.toHaveBeenCalled();
+  });
+
+  it("preserves the ZIP write error when abort also rejects", async () => {
+    const blob = new Blob(["zip data"], { type: "application/zip" });
+    const writeError = new Error("ZIP write failed");
+    mockWritable.write.mockRejectedValue(writeError);
+    mockWritable.abort.mockRejectedValue(new Error("Abort failed"));
+
+    await expect(saveBlob("archive.zip", blob)).rejects.toBe(writeError);
+
+    expect(mockWritable.abort).toHaveBeenCalledOnce();
+    expect(mockWritable.close).not.toHaveBeenCalled();
   });
 
   it("AbortError: does nothing", async () => {
@@ -273,6 +318,7 @@ describe("saveBlob — showSaveFilePicker path", () => {
     const blob = new Blob(["data"]);
     await saveBlob("archive.zip", blob);
 
+    expect(mockFileHandle.createWritable).not.toHaveBeenCalled();
     expect(createObjectURLSpy).not.toHaveBeenCalled();
   });
 });
