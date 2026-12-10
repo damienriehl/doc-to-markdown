@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { cleanMarkdown } from "../cleanMarkdown.js";
 import { stripImageEmbeds } from "../stripImages.js";
 
 describe("stripImageEmbeds", () => {
@@ -45,5 +46,25 @@ describe("stripImageEmbeds", () => {
   it("Test 8: audio embeds (data:audio/) are also stripped", () => {
     const md = "![fig](data:audio/mpeg;base64,AAAA...)";
     expect(stripImageEmbeds(md)).toBe("[Image: fig]");
+  });
+
+  it("strips a complete local image with a parenthesized filename", () => {
+    const md = "Before ![figure](media/figure(1).png) after";
+    expect(stripImageEmbeds(md)).toBe("Before [Image: figure] after");
+  });
+
+  it("strips a complete local image with an escaped closing parenthesis", () => {
+    const md = String.raw`![figure](media/figure\).png)`;
+    expect(stripImageEmbeds(md)).toBe("[Image: figure]");
+  });
+
+  it("preserves an external image adjacent to a local image", () => {
+    const md = "![](media/figure((1)).png)![chart](https://example.com/chart.png)";
+    expect(stripImageEmbeds(md)).toBe("[Image removed]![chart](https://example.com/chart.png)");
+  });
+
+  it("strips a local image with escaped parentheses during browser cleanup", () => {
+    const md = String.raw`Before ![figure](media/figure\).png) after`;
+    expect(cleanMarkdown(md)).toBe("Before [Image: figure] after\n");
   });
 });
