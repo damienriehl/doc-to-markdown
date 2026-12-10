@@ -147,25 +147,27 @@ async function readAllEntries(reader) {
 }
 
 /**
- * Recursively traverse a FileSystemEntry and collect all File objects.
+ * Recursively collect File objects in depth-first reader order.
  */
-async function traverseEntry(entry, files) {
+async function traverseEntry(entry) {
   if (entry.isFile) {
     const file = await new Promise((resolve, reject) => {
       entry.file(resolve, reject);
     });
     // Skip OS artifacts and unsupported files
     if (!isOsArtifact(entry.fullPath) && (isSupportedFile(file.name) || getExtension(file.name) === "zip")) {
-      files.push(file);
+      return [file];
     }
   } else if (entry.isDirectory) {
     // Skip OS artifact directories
     const dirName = entry.name;
-    if (dirName.startsWith(".") || dirName === "__MACOSX" || dirName === "__pycache__") return;
+    if (dirName.startsWith(".") || dirName === "__MACOSX" || dirName === "__pycache__") return [];
 
     const allEntries = await readAllEntries(entry.createReader());
-    await Promise.all(allEntries.map(child => traverseEntry(child, files)));
+    const childFiles = await Promise.all(allEntries.map(traverseEntry));
+    return childFiles.flat();
   }
+  return [];
 }
 
 /**
@@ -190,9 +192,8 @@ export async function resolveDataTransferItems(dataTransferItems) {
 
   if (entries.length === 0) return plainFiles;
 
-  const files = [...plainFiles];
-  await Promise.all(entries.map(entry => traverseEntry(entry, files)));
-  return files;
+  const entryFiles = await Promise.all(entries.map(traverseEntry));
+  return plainFiles.concat(entryFiles.flat());
 }
 
 /**
