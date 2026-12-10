@@ -1,5 +1,13 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
-import { clearServerCache, isServerAvailable, slugify } from "../serverApi.js";
+import {
+  clearServerCache,
+  convertViaServer,
+  deleteProjectOnServer,
+  isServerAvailable,
+  renameProjectOnServer,
+  saveProjectToServer,
+  slugify,
+} from "../serverApi.js";
 
 // --- slugify (pure function, no mocking needed) ---
 
@@ -271,5 +279,39 @@ describe("deleteProjectOnServer", () => {
     fetch.mockRejectedValueOnce(new Error("Network error"));
     const result = await deleteProjectOnServer("test");
     expect(result).toBeNull();
+  });
+});
+
+describe("successful responses with unreadable JSON", () => {
+  let decodeError;
+
+  beforeEach(() => {
+    decodeError = new SyntaxError("Malformed JSON");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: vi.fn().mockRejectedValue(decodeError),
+    }));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["save", () => saveProjectToServer("test", { id: "p1" })],
+    ["rename", () => renameProjectOnServer("old", "new")],
+    ["delete", () => deleteProjectOnServer("test")],
+  ])("returns null and warns when %s cannot decode the response", async (operation, syncProject) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(syncProject()).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledExactlyOnceWith(`[server sync] ${operation} error:`, decodeError);
+  });
+
+  it("rejects when conversion cannot decode the response", async () => {
+    const file = new File(["sample"], "sample.txt", { type: "text/plain" });
+
+    await expect(convertViaServer(file)).rejects.toBe(decodeError);
   });
 });
