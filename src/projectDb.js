@@ -78,14 +78,36 @@ export async function _resetDbForTest() {
  * @returns {Promise<void>}
  */
 export async function putProject(projectRecord) {
+  await writeWithStorageError(() => getDb().projects.put(projectRecord));
+}
+
+async function writeWithStorageError(write) {
   try {
-    await getDb().projects.put(projectRecord);
+    await write();
   } catch (err) {
-    if (err.name === "QuotaExceededError") {
+    // Dexie wraps per-file bulkPut failures in a BulkError.
+    if (err.name === "QuotaExceededError" ||
+        err.failures?.some(failure => failure.name === "QuotaExceededError")) {
       throw new Error("Storage full. Free up browser storage and try again.");
     }
     throw err;
   }
+}
+
+/**
+ * Commit project metadata and source files together. Prepare all blobs before calling.
+ *
+ * @param {Object} projectRecord - The project metadata object to persist
+ * @param {Array<{ id: string, file: File, name: string }>} blobs - Source files to store
+ * @returns {Promise<void>}
+ */
+export async function putProjectWithFiles(projectRecord, blobs) {
+  const db = getDb();
+  const records = fileRecords(projectRecord.id, blobs);
+  await writeWithStorageError(() => db.transaction("rw", db.projects, db.files, async () => {
+    await db.projects.put(projectRecord);
+    if (records.length > 0) await db.files.bulkPut(records);
+  }));
 }
 
 /**
@@ -145,7 +167,11 @@ export async function renameProject(id, newName) {
  * @returns {Promise<void>}
  */
 export async function putFiles(projectId, blobs) {
-  const records = blobs.map(({ id, file, name }) => ({
+  await writeWithStorageError(() => getDb().files.bulkPut(fileRecords(projectId, blobs)));
+}
+
+function fileRecords(projectId, blobs) {
+  return blobs.map(({ id, file, name }) => ({
     id,
     projectId,
     blob: file,
@@ -154,15 +180,6 @@ export async function putFiles(projectId, blobs) {
     type: file.type,
     lastModified: file.lastModified,
   }));
-
-  try {
-    await getDb().files.bulkPut(records);
-  } catch (err) {
-    if (err.name === "QuotaExceededError") {
-      throw new Error("Storage full. Free up browser storage and try again.");
-    }
-    throw err;
-  }
 }
 
 /**

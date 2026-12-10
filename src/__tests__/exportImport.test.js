@@ -17,7 +17,9 @@
  */
 
 import "fake-indexeddb/auto";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { failBlobWrite } from "./failBlobWrite.js";
+import { isServerAvailable, saveProjectToServer } from "../serverApi.js";
 
 // --- localStorage mock -------------------------------------------------------
 // Vitest runs in Node where localStorage is a non-functional stub.
@@ -56,8 +58,8 @@ vi.mock("../serverApi.js", async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    isServerAvailable: async () => false,
-    saveProjectToServer: async () => null,
+    isServerAvailable: vi.fn().mockResolvedValue(false),
+    saveProjectToServer: vi.fn().mockResolvedValue(null),
   };
 });
 
@@ -123,10 +125,13 @@ async function zipToEntries(blob) {
 // --- beforeEach --------------------------------------------------------------
 
 beforeEach(async () => {
+  vi.clearAllMocks();
   await _resetDbForTest();
   localStorage.clear();
   capturedBlob = null;
 });
+
+afterEach(() => vi.restoreAllMocks());
 
 // --- exportProject tests -----------------------------------------------------
 
@@ -234,6 +239,39 @@ describe("exportProject", () => {
 // --- importProject tests -----------------------------------------------------
 
 describe("importProject", () => {
+  it("leaves no project or files after a later source write fails, then retries the same ZIP", async () => {
+    const originalId = await seedProject("My Book", [
+      makeChapter({ blobId: "original-1", file: fakeFile("ch01.docx", "first source") }),
+      makeChapter({
+        blobId: "original-2", fileName: "ch02.docx", file: fakeFile("ch02.docx", "second source"),
+      }),
+    ]);
+    await exportProject(originalId, "full");
+    const zipFile = new File([capturedBlob], "my-book.zip", { type: "application/zip" });
+    const original = await getProject(originalId);
+    const refreshList = vi.fn();
+
+    const blobWrite = failBlobWrite("ch02.docx");
+    const failedImport = importProject(zipFile, refreshList);
+    await expect(failedImport).rejects.toThrow();
+    expect(refreshList).not.toHaveBeenCalled();
+    expect(isServerAvailable).not.toHaveBeenCalled();
+    expect(await listProjects()).toEqual([original]);
+    const [failedBlob] = blobWrite.mock.calls.find(([record]) => record.name === "ch02.docx");
+    expect(await getFiles(failedBlob.projectId)).toEqual(new Map());
+
+    blobWrite.mockRestore();
+    isServerAvailable.mockResolvedValueOnce(true);
+    const importedId = await importProject(zipFile, refreshList);
+    const imported = await getProject(importedId);
+    expect(imported.name).toBe("My Book (2)");
+    expect(refreshList).toHaveBeenCalledExactlyOnceWith(await listProjects());
+    expect(saveProjectToServer).toHaveBeenCalledExactlyOnceWith("my-book-2", imported);
+    const files = await getFiles(importedId);
+    expect(await files.get(imported.chapters[0].blobId).text()).toBe("first source");
+    expect(await files.get(imported.chapters[1].blobId).text()).toBe("second source");
+  });
+
   it("Test 5 (full ZIP import): writes new UUID, chapters intact, source blobs in IDB", async () => {
     const blobId = crypto.randomUUID();
     const chapter = makeChapter({
