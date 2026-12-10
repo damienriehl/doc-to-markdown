@@ -352,12 +352,14 @@ export function useProjectStore() {
   const [activeProjectName, setActiveProjectName] = useState("");
   const [projectList, setProjectList] = useState([]);
   const [bootStatus, setBootStatus] = useState("idle");   // "idle" | "loading" | "ready"
-  const [saveStatus, setSaveStatus] = useState("saved");  // "saved" | "unsaved" | "saving"
+  const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
   const [serverConnected, setServerConnected] = useState(false);
 
-  // Tracks the snapshot at last save/load — used for isDirty comparison
-  const savedSnapshotRef = useRef(null);
+  const [savedSnapshot, setSavedSnapshot] = useState(null);
+
+  // A save can finish after the workspace it started in has been replaced.
+  const workspaceVersionRef = useRef(0);
 
   // Monotonically increasing counter — stale async loads are detected by mismatch
   const loadTokenRef = useRef(0);
@@ -385,7 +387,7 @@ export function useProjectStore() {
             setActiveProjectName(record.name);
             // Set snapshot from deserialized values (NOT from React state, which hasn't
             // updated yet) — prevents false-positive isDirty flicker after mount
-            savedSnapshotRef.current = buildSnapshot(b, c);
+            setSavedSnapshot(buildSnapshot(b, c));
           }
         }
         // Check server availability for status dot (no extra network round-trip if already cached)
@@ -398,24 +400,13 @@ export function useProjectStore() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // --- isDirty (derived) ----------------------------------------------------
+  // --- Save state derived from current and committed snapshots --------------
 
-  const isDirty = useMemo(() => {
-    if (savedSnapshotRef.current === null) {
-      // No project ever saved/loaded — dirty only when user has added content
-      return chapters.length > 0 || book.title !== "";
-    }
-    return buildSnapshot(book, chapters) !== savedSnapshotRef.current;
-  }, [book, chapters]);
-
-  // --- saveStatus sync effect -----------------------------------------------
-
-  useEffect(() => {
-    setSaveStatus((prev) => {
-      if (prev === "saving") return prev; // never interrupt an in-flight save
-      return isDirty ? "unsaved" : "saved";
-    });
-  }, [isDirty]);
+  const currentSnapshot = useMemo(() => buildSnapshot(book, chapters), [book, chapters]);
+  const isDirty = savedSnapshot === null
+    ? chapters.length > 0 || book.title !== ""
+    : currentSnapshot !== savedSnapshot;
+  const saveStatus = isSaving ? "saving" : (isDirty || saveError ? "unsaved" : "saved");
 
   // --- beforeunload guard ---------------------------------------------------
 
@@ -444,46 +435,51 @@ export function useProjectStore() {
    */
   const save = useCallback(
     async (name) => {
+      const workspaceVersion = workspaceVersionRef.current;
       const id = activeProjectId || crypto.randomUUID();
       const projectName = name || activeProjectName || "Untitled";
       setSaveError(null);
-      setSaveStatus("saving");
+      setIsSaving(true);
+      let projectRecord;
       try {
-        const { projectRecord, blobs } = serializeProject({
+        const serialized = serializeProject({
           id,
           name: projectName,
           book,
           chapters,
           uiState: {},
         });
-        await putProjectWithFiles(projectRecord, blobs);
-        saveLastProjectId(id);
-        await requestPersistentStorage();
-        setActiveProjectId(id);
-        setActiveProjectName(projectName);
-        // Capture snapshot from local vars (NOT React state — state may not have
-        // re-rendered yet, but book/chapters captured via useCallback closure are current)
-        savedSnapshotRef.current = buildSnapshot(book, chapters);
-        setSaveStatus("saved");
-        // Fire-and-forget server sync
-        const slug = slugify(projectName);
-        fireAndForget(
-          isServerAvailable().then(up => {
-            setServerConnected(up);
-            if (up) return saveProjectToServer(slug, projectRecord);
-          })
-        );
-        // Refresh project list
-        const list = await listProjects();
-        setProjectList(list);
-        return id;
+        projectRecord = serialized.projectRecord;
+        await putProjectWithFiles(projectRecord, serialized.blobs);
       } catch (err) {
-        setSaveError(err?.message || "Could not save the project. Try again.");
-        setSaveStatus("unsaved");
+        if (workspaceVersion === workspaceVersionRef.current) {
+          setSaveError(err?.message || "Could not save the project. Try again.");
+          setIsSaving(false);
+        }
         throw err;
       }
+
+      if (workspaceVersion === workspaceVersionRef.current) {
+        saveLastProjectId(id);
+        setActiveProjectId(id);
+        setActiveProjectName(projectName);
+        setSavedSnapshot(currentSnapshot);
+        setIsSaving(false);
+      }
+
+      // Fire-and-forget server sync
+      const slug = slugify(projectName);
+      fireAndForget(
+        isServerAvailable().then(up => {
+          setServerConnected(up);
+          if (up) return saveProjectToServer(slug, projectRecord);
+        })
+      );
+      await requestPersistentStorage();
+      setProjectList(await listProjects());
+      return id;
     },
-    [book, chapters, activeProjectId, activeProjectName]
+    [book, chapters, currentSnapshot, activeProjectId, activeProjectName]
   );
 
   // --- renameProject --------------------------------------------------------
@@ -525,19 +521,21 @@ export function useProjectStore() {
    * @param {string} id - Project UUID
    */
   const handleDeleteProject = useCallback(async (id) => {
+    const workspaceVersion = workspaceVersionRef.current;
     // Capture name before IDB delete (needed for server delete)
     const deletedName = projectList.find(p => p.id === id)?.name;
     await deleteProjectFromDb(id);
     const list = await listProjects();
     setProjectList(list);
-    if (id === activeProjectId) {
+    if (id === activeProjectId && workspaceVersion === workspaceVersionRef.current) {
       // Reset to blank workspace when deleting the active project
+      workspaceVersionRef.current++;
       setBook({ title: "", author: "" });
       setChapters([]);
       setActiveProjectId(null);
       setActiveProjectName("");
-      savedSnapshotRef.current = null;
-      setSaveStatus("saved");
+      setSavedSnapshot(null);
+      setIsSaving(false);
       setSaveError(null);
       try { localStorage.removeItem("doc-to-markdown:lastProjectId"); } catch { /* ignore */ }
     }
@@ -568,14 +566,15 @@ export function useProjectStore() {
     const blobMap = await getFiles(id);
     if (token !== loadTokenRef.current) return null; // stale — a newer load won
     const { book: b, chapters: c } = deserializeProject(record, blobMap);
+    workspaceVersionRef.current++;
     setBook(b);
     setChapters(c);
     setActiveProjectId(id);
     setActiveProjectName(record.name);
     saveLastProjectId(id);
     // Set snapshot from deserialized values — prevents false-positive isDirty after load
-    savedSnapshotRef.current = buildSnapshot(b, c);
-    setSaveStatus("saved");
+    setSavedSnapshot(buildSnapshot(b, c));
+    setIsSaving(false);
     setSaveError(null);
     return { book: b, chapters: c };
   }, []);
@@ -626,12 +625,13 @@ export function useProjectStore() {
    * Reset to a blank in-memory project (does not delete anything from IDB).
    */
   const newProject = useCallback(() => {
+    workspaceVersionRef.current++;
     setBook({ title: "", author: "" });
     setChapters([]);
     setActiveProjectId(null);
     setActiveProjectName("");
-    savedSnapshotRef.current = null;
-    setSaveStatus("saved");
+    setSavedSnapshot(null);
+    setIsSaving(false);
     setSaveError(null);
   }, []);
 

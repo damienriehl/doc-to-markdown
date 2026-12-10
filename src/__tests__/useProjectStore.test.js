@@ -9,6 +9,7 @@
 
 import "fake-indexeddb/auto";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import * as projectDb from "../projectDb.js";
 import { failBlobWrite } from "./failBlobWrite.js";
 
 // --- localStorage mock -------------------------------------------------------
@@ -20,7 +21,6 @@ const localStorageMock = {
   removeItem: (key) => { _localStorageMap.delete(key); },
   clear: () => { _localStorageMap.clear(); },
 };
-vi.stubGlobal("localStorage", localStorageMock);
 
 import {
   putProject,
@@ -41,19 +41,38 @@ import { isServerAvailable, saveProjectToServer } from "../serverApi.js";
 let stateSlots;
 let nextSlot;
 vi.mock("react", () => {
-  // Render the hook's actions without mounting a DOM or running boot effects.
+  // Render the hook without a DOM, retaining memo values and effect cleanups between renders.
+  function dependenciesChanged(previous, dependencies) {
+    return !previous || dependencies.some((value, index) => !Object.is(value, previous[index]));
+  }
+
   function useState(initialValue) {
     const slot = nextSlot++;
     if (!(slot in stateSlots)) stateSlots[slot] = initialValue;
-    return [stateSlots[slot], (value) => { stateSlots[slot] = value; }];
+    return [stateSlots[slot], (value) => {
+      stateSlots[slot] = typeof value === "function" ? value(stateSlots[slot]) : value;
+    }];
   }
 
   return {
     useState,
     useRef: (current) => useState({ current })[0],
     useCallback: (callback) => callback,
-    useMemo: (compute) => compute(),
-    useEffect: () => {},
+    useMemo(compute, dependencies) {
+      const slot = nextSlot++;
+      if (dependenciesChanged(stateSlots[slot]?.dependencies, dependencies)) {
+        stateSlots[slot] = { dependencies, value: compute() };
+      }
+      return stateSlots[slot].value;
+    },
+    useEffect(effect, dependencies) {
+      const slot = nextSlot++;
+      // Boot hydration is outside these tests. Run effects that respond to state changes.
+      if (dependencies.length && dependenciesChanged(stateSlots[slot]?.dependencies, dependencies)) {
+        stateSlots[slot]?.cleanup?.();
+        stateSlots[slot] = { dependencies, cleanup: effect() };
+      }
+    },
   };
 });
 
@@ -96,12 +115,34 @@ function makeChapter(overrides = {}) {
 
 const defaultBook = { title: "Test Book", author: "Test Author" };
 
+function deferProjectWrite() {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const write = projectDb.putProjectWithFiles;
+  vi.spyOn(projectDb, "putProjectWithFiles").mockImplementationOnce(async (record, blobs) => {
+    await pending;
+    return write(record, blobs);
+  });
+  return release;
+}
+
+function navigationIsBlocked() {
+  return !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+}
+
 beforeEach(async () => {
+  stateSlots = [];
+  vi.stubGlobal("localStorage", localStorageMock);
+  vi.stubGlobal("window", new EventTarget());
+  vi.clearAllMocks();
   await _resetDbForTest();
   localStorage.clear();
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 // --- buildSnapshot -----------------------------------------------------------
 
@@ -164,7 +205,6 @@ describe("buildSnapshot", () => {
 
 describe("save round-trip", () => {
   it("reports sources saved for the active project independently of unsaved edits", async () => {
-    stateSlots = [];
     const { projectRecord, blobs } = serializeProject({
       id: "saved-project", name: "Original", book: defaultBook, chapters: [makeChapter()],
     });
@@ -190,7 +230,6 @@ describe("save round-trip", () => {
   });
 
   it("preserves the saved record and blobs when a later blob write fails, then retries", async () => {
-    stateSlots = [];
     const id = "saved-project";
     const chapter = makeChapter({ blobId: "existing-blob" });
     const { projectRecord, blobs } = serializeProject({
@@ -209,12 +248,19 @@ describe("save round-trip", () => {
     ]);
 
     const blobWrite = failBlobWrite("ch02.docx");
+    const releaseWrite = deferProjectWrite();
     const failedSave = renderStore().save("Updated");
+    const editedBook = { ...defaultBook, title: "Edited During Failed Save" };
+    renderStore().setBook(editedBook);
+    releaseWrite();
     const storageError = "Storage full. In Projects, export anything you want to keep, then delete unneeded projects and try again.";
     await expect(failedSave).rejects.toThrow(storageError);
     expect(isServerAvailable).not.toHaveBeenCalled();
     expect(renderStore().saveStatus).toBe("unsaved");
     expect(renderStore().saveError).toBe(storageError);
+    expect(renderStore().book).toEqual(editedBook);
+    expect(renderStore().isDirty).toBe(true);
+    expect(navigationIsBlocked()).toBe(true);
     expect(await getProject(id)).toEqual(projectRecord);
     const savedFiles = await getFiles(id);
     expect([...savedFiles.keys()]).toEqual(["existing-blob"]);
@@ -227,11 +273,104 @@ describe("save round-trip", () => {
     expect(renderStore().saveError).toBeNull();
     const updatedRecord = await getProject(id);
     expect(updatedRecord.name).toBe("Updated");
+    expect(updatedRecord.book).toEqual(editedBook);
     expect(saveProjectToServer).toHaveBeenCalledExactlyOnceWith("updated", updatedRecord);
     const updatedFiles = await getFiles(id);
     expect(await updatedFiles.get("existing-blob").text()).toBe("replacement");
     expect(await updatedFiles.get("new-blob").text()).toBe("second");
     expect((await renderStore().readStorageDiagnostics()).projectSourceBytes).toBe(17);
+  });
+
+  it("keeps edits made during a save unsaved and guarded until the next save", async () => {
+    const chapter = makeChapter({ markdownContent: "# Save snapshot" });
+    const store = renderStore();
+    store.setBook(defaultBook);
+    store.setChapters([chapter]);
+
+    const releaseWrite = deferProjectWrite();
+    const firstSave = renderStore().save("Project");
+    const savingStore = renderStore();
+    expect(savingStore.saveStatus).toBe("saving");
+    expect(await listProjects()).toEqual([]);
+
+    const editedBook = { ...defaultBook, title: "Edited During Save" };
+    const editedChapter = { ...chapter, markdownContent: "# Pending edit" };
+    savingStore.setBook(editedBook);
+    savingStore.setChapters([editedChapter]);
+    expect(renderStore().saveStatus).toBe("saving");
+
+    releaseWrite();
+    const id = await firstSave;
+    const firstRecord = await getProject(id);
+    expect(firstRecord.book).toEqual(defaultBook);
+    expect(firstRecord.chapters[0].markdownContent).toBe(chapter.markdownContent);
+    expect(await (await getFiles(id)).get(firstRecord.chapters[0].blobId).text()).toBe("test-content");
+
+    const editedStore = renderStore();
+    expect(editedStore.book).toEqual(editedBook);
+    expect(editedStore.chapters).toEqual([editedChapter]);
+    expect(editedStore.saveStatus).toBe("unsaved");
+    expect(editedStore.isDirty).toBe(true);
+    expect(navigationIsBlocked()).toBe(true);
+    await expect(editedStore.switchProject(id)).resolves.toEqual({ blocked: true, pendingId: id });
+    editedStore.cancelSwitch();
+
+    await expect(editedStore.save()).resolves.toBe(id);
+    const secondRecord = await getProject(id);
+    expect(secondRecord.book).toEqual(editedBook);
+    expect(secondRecord.chapters[0].markdownContent).toBe(editedChapter.markdownContent);
+    const savedStore = renderStore();
+    expect(savedStore.saveStatus).toBe("saved");
+    expect(savedStore.isDirty).toBe(false);
+    expect(navigationIsBlocked()).toBe(false);
+    await expect(savedStore.switchProject(id)).resolves.toMatchObject({ book: editedBook });
+  });
+
+  it("checks dirtiness again when a save commits after edits revert to the previous revision", async () => {
+    const { projectRecord } = serializeProject({
+      id: "saved-project", name: "Original", book: defaultBook, chapters: [],
+    });
+    await putProject(projectRecord);
+    await renderStore().load(projectRecord.id);
+    const editedBook = { ...defaultBook, title: "Next Revision" };
+    renderStore().setBook(editedBook);
+
+    const releaseWrite = deferProjectWrite();
+    const saving = renderStore().save();
+    renderStore().setBook(defaultBook);
+    expect(renderStore().isDirty).toBe(false);
+    expect(navigationIsBlocked()).toBe(false);
+    releaseWrite();
+    await saving;
+
+    expect((await getProject(projectRecord.id)).book).toEqual(editedBook);
+    const store = renderStore();
+    expect(store.isDirty).toBe(true);
+    expect(store.saveStatus).toBe("unsaved");
+    expect(navigationIsBlocked()).toBe(true);
+  });
+
+  it("keeps the new workspace active after the original workspace finishes saving", async () => {
+    renderStore().setBook(defaultBook);
+    const releaseWrite = deferProjectWrite();
+    const oldSave = renderStore().save("Original Workspace");
+
+    renderStore().newProject();
+    const newBook = { title: "New Workspace", author: "" };
+    renderStore().setBook(newBook);
+    releaseWrite();
+    const oldId = await oldSave;
+
+    expect((await getProject(oldId)).book).toEqual(defaultBook);
+    const currentStore = renderStore();
+    expect(currentStore.projectList).toContainEqual(expect.objectContaining({ id: oldId }));
+    expect(currentStore.activeProjectId).toBeNull();
+    expect(currentStore.activeProjectName).toBe("");
+    expect(getLastProjectId()).toBeNull();
+    expect(currentStore.book).toEqual(newBook);
+    expect(currentStore.saveStatus).toBe("unsaved");
+    expect(currentStore.isDirty).toBe(true);
+    expect(navigationIsBlocked()).toBe(true);
   });
 
   it("serializes, persists to IDB, and retrieves project with name matching what was saved", async () => {
