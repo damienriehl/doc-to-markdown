@@ -106,6 +106,8 @@ function buildIndexContent(chapters, book) {
 
 // --- exportProject -----------------------------------------------------------
 
+const BLOB_ID_SOURCE_LAYOUT = "blob-id";
+
 /**
  * Export a project as a ZIP archive.
  *
@@ -126,7 +128,8 @@ export async function exportProject(id, mode) {
 
   if (mode === "full") {
     // project.json at root
-    zip.file("project.json", JSON.stringify(record, null, 2));
+    const archivedRecord = { ...record, sourceLayout: BLOB_ID_SOURCE_LAYOUT };
+    zip.file("project.json", JSON.stringify(archivedRecord, null, 2));
 
     // sources/ — original uploaded files as blobs from IDB
     const blobMap = await getFiles(id);
@@ -135,7 +138,7 @@ export async function exportProject(id, mode) {
       const file = blobMap.get(chapter.blobId);
       if (file) {
         const ab = await file.arrayBuffer();
-        sourcesFolder.file(chapter.fileName, ab);
+        sourcesFolder.file(chapter.blobId, ab);
       }
     }
 
@@ -199,9 +202,12 @@ export async function importProject(file, setProjectList, setServerConnected) {
 
   // --- Parse project record ---
   let projectRecord;
+  let sourceKey = "fileName";
   if (hasProjectJson) {
     const raw = await zip.files["project.json"].async("string");
-    projectRecord = JSON.parse(raw);
+    const { sourceLayout, ...record } = JSON.parse(raw);
+    projectRecord = record;
+    if (sourceLayout === BLOB_ID_SOURCE_LAYOUT) sourceKey = "blobId";
   } else {
     // Outputs-only ZIP: construct minimal projectRecord from .md filenames
     const zipName = file.name.replace(/\.zip$/i, "") || "Imported Project";
@@ -238,24 +244,6 @@ export async function importProject(file, setProjectList, setServerConnected) {
     };
   }
 
-  // --- Assign new UUIDs (always fresh, never overwrite) ---
-  // The project id AND every chapter blobId must be regenerated. The `files`
-  // store is keyed by blobId, so reusing the blobIds embedded in an imported
-  // project.json would overwrite an existing project's blob
-  // records and silently steal its source files (data loss). Fresh blobIds
-  // (and chapter ids) keep every imported project fully independent.
-  const newId = crypto.randomUUID();
-  projectRecord = {
-    ...projectRecord,
-    id: newId,
-    updatedAt: new Date().toISOString(),
-    chapters: (projectRecord.chapters ?? []).map((ch) => ({
-      ...ch,
-      id: crypto.randomUUID(),
-      blobId: crypto.randomUUID(),
-    })),
-  };
-
   // --- Name collision resolution ---
   const existingProjects = await listProjects();
   const existingNames = new Set(existingProjects.map(p => p.name));
@@ -265,18 +253,30 @@ export async function importProject(file, setProjectList, setServerConnected) {
     while (existingNames.has(`${projectRecord.name} (${counter})`)) counter++;
     finalName = `${projectRecord.name} (${counter})`;
   }
-  projectRecord.name = finalName;
 
-  // Extract sources before starting the IndexedDB transaction.
+  // Find each source with its archived key, then assign fresh IDs so the
+  // imported chapters and files cannot overwrite another project's records.
+  const chapters = [];
   const blobs = [];
   for (const chapter of projectRecord.chapters ?? []) {
-    const path = `sources/${chapter.fileName}`;
-    if (zip.files[path]) {
-      const blobData = await zip.files[path].async("blob");
+    const source = zip.file(`sources/${chapter[sourceKey]}`);
+    const blobId = crypto.randomUUID();
+    chapters.push({ ...chapter, id: crypto.randomUUID(), blobId });
+    if (source) {
+      const blobData = await source.async("blob");
       const fileObj = new File([blobData], chapter.fileName);
-      blobs.push({ id: chapter.blobId, file: fileObj, name: chapter.fileName });
+      blobs.push({ id: blobId, file: fileObj, name: chapter.fileName });
     }
   }
+
+  const newId = crypto.randomUUID();
+  projectRecord = {
+    ...projectRecord,
+    id: newId,
+    name: finalName,
+    updatedAt: new Date().toISOString(),
+    chapters,
+  };
   await putProjectWithFiles(projectRecord, blobs);
 
   // --- Fire-and-forget server sync ---

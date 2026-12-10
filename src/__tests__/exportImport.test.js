@@ -160,9 +160,10 @@ describe("exportProject", () => {
     const projectJson = JSON.parse(await getFile("project.json"));
     expect(projectJson.name).toBe("My Book");
     expect(projectJson.chapters.length).toBe(1);
+    expect(projectJson.sourceLayout).toBe("blob-id");
 
     // sources/ with original file
-    expect(files["sources/ch01.docx"]).toBeDefined();
+    expect(await getFile("sources/blob-1")).toBe("docx-bytes");
 
     // outputs/ with Markdown file
     expect(files["outputs/01-chapter-1.md"]).toBeDefined();
@@ -232,7 +233,7 @@ describe("exportProject", () => {
     // project.json is always present
     expect(files["project.json"]).toBeDefined();
     // sources/ present because we have a file
-    expect(files["sources/ch01.docx"]).toBeDefined();
+    expect(files["sources/blob-1"]).toBeDefined();
   });
 });
 
@@ -337,6 +338,82 @@ describe("importProject", () => {
     expect(ch1).toBeDefined();
     expect(ch2).toBeDefined();
     expect(ch1.markdownContent).toContain("Chapter 1");
+  });
+
+  it("round-trips different sources with the same filename", async () => {
+    const fileName = "chapter.docx";
+    const chapters = [
+      makeChapter({ fileName, file: fakeFile(fileName, "first chapter bytes") }),
+      makeChapter({ chapterNum: 2, fileName, file: fakeFile(fileName, "second chapter bytes") }),
+    ];
+    const originalId = await seedProject("Same Names", chapters);
+    await exportProject(originalId, "full");
+    const { getFile } = await zipToEntries(capturedBlob);
+
+    const importedId = await importProject(new File([capturedBlob], "same-names.zip"));
+    const imported = await getProject(importedId);
+    const importedFiles = await getFiles(importedId);
+    const originalFiles = await getFiles(originalId);
+
+    expect(importedFiles.size).toBe(2);
+    expect(imported).not.toHaveProperty("sourceLayout");
+    for (const [index, chapter] of chapters.entries()) {
+      const restored = imported.chapters[index];
+      expect(restored.blobId).not.toBe(chapter.blobId);
+      expect(restored.fileName).toBe(fileName);
+      const restoredFile = importedFiles.get(restored.blobId);
+      expect(restoredFile.name).toBe(fileName);
+      const expectedBytes = await chapter.file.text();
+      expect(await restoredFile.text()).toBe(expectedBytes);
+      expect(await originalFiles.get(chapter.blobId).text()).toBe(expectedBytes);
+      expect(await getFile(`sources/${chapter.blobId}`)).toBe(expectedBytes);
+    }
+  });
+
+  it("imports filename-keyed sources from an older ZIP", async () => {
+    const fileName = crypto.randomUUID();
+    const chapters = [
+      makeChapter({ fileName, file: null }),
+      makeChapter({ chapterNum: 2, blobId: fileName, fileName: "missing.docx", file: null }),
+    ];
+    const { projectRecord } = serializeProject({
+      id: crypto.randomUUID(), name: "Legacy", book: {}, chapters,
+    });
+    const zip = new JSZip();
+    zip.file("project.json", JSON.stringify(projectRecord));
+    zip.file(`sources/${fileName}`, "legacy source bytes");
+
+    const zipBlob = await zip.generateAsync({ type: "blob" });
+    const importedId = await importProject(new File([zipBlob], "legacy.zip"));
+    const { chapters: [restored, missing] } = await getProject(importedId);
+    const files = await getFiles(importedId);
+
+    expect(restored.blobId).not.toBe(chapters[0].blobId);
+    expect(restored.fileName).toBe(fileName);
+    expect(files.get(restored.blobId).name).toBe(fileName);
+    expect(await files.get(restored.blobId).text()).toBe("legacy source bytes");
+    expect(files.has(missing.blobId)).toBe(false);
+  });
+
+  it("keeps a chapter with no saved source even when its name matches an archived blob ID", async () => {
+    const savedChapter = makeChapter({ file: fakeFile("ch01.docx", "only saved source") });
+    const missingChapter = makeChapter({
+      chapterNum: 2,
+      file: null,
+      fileName: savedChapter.blobId,
+      markdownContent: "# No source",
+    });
+    const projectId = await seedProject("Missing Source", [savedChapter, missingChapter]);
+    await exportProject(projectId, "full");
+
+    const importedId = await importProject(new File([capturedBlob], "missing-source.zip"));
+    const { chapters: [saved, missing] } = await getProject(importedId);
+    const files = await getFiles(importedId);
+
+    expect(await files.get(saved.blobId).text()).toBe("only saved source");
+    expect(missing.fileName).toBe(missingChapter.fileName);
+    expect(missing.markdownContent).toBe("# No source");
+    expect(files.has(missing.blobId)).toBe(false);
   });
 
   it("Test 7 (name collision): appends (2) suffix when name already exists", async () => {
